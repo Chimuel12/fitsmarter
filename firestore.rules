@@ -1,27 +1,47 @@
 rules_version = '2';
 // FitSmarter security rules: paste into Firebase console → Firestore → Rules → Publish.
+//
+// Privacy by default (GDPR): nobody can list who uses FitSmarter or which groups exist. You read a
+// profile only by its id (which you learn from a group you share), a group only by its 6-letter
+// code (the invitation), and a feed only as a member. Posts are workout summaries, shared only after
+// the consent screen, with a fixed set of fields and sizes.
 service cloud.firestore {
   match /databases/{db}/documents {
     function signedIn() { return request.auth != null; }
     function isMe(uid) { return signedIn() && request.auth.uid == uid; }
+    function str(v, max) { return v is string && v.size() <= max; }
+    function hasConsent() {
+      let path = /databases/$(db)/documents/users/$(request.auth.uid);
+      return exists(path) && get(path).data.get('consent', null) != null;
+    }
 
-    // profiles: anyone signed in can read names; only you can write yours
+    // profiles: one by id, never the whole list; only you write yours
     match /users/{uid} {
-      allow read: if signedIn();
-      allow write: if isMe(uid);
+      allow get: if signedIn();
+      allow list: if false;
+      allow create, update: if isMe(uid)
+        && str(request.resource.data.get('name', ''), 60)
+        && str(request.resource.data.get('photo', ''), 1000);
+      allow delete: if isMe(uid);
       match /activities/{id} {
+        allow read, write: if isMe(uid);
+      }
+      // saved workouts (exercise packs) are private too
+      match /routines/{id} {
         allow read, write: if isMe(uid);
       }
     }
 
     match /groups/{gid} {
       function members() { return get(/databases/$(db)/documents/groups/$(gid)).data.members; }
-      // knowing the 6-letter code is the invitation
-      allow read: if signedIn();
+      // knowing the 6-letter code is the invitation: one group by its code, and a list only of
+      // the groups you are in (the app asks with members array-contains you)
+      allow get: if signedIn();
+      allow list: if signedIn() && request.auth.uid in resource.data.members;
       allow create: if signedIn()
         && request.resource.data.owner == request.auth.uid
         && request.resource.data.members == [request.auth.uid]
-        && request.resource.data.name is string && request.resource.data.name.size() <= 40;
+        && str(request.resource.data.name, 40);
       // you can only add or remove yourself
       allow update: if signedIn()
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members'])
@@ -29,15 +49,36 @@ service cloud.firestore {
         && resource.data.members.toSet().difference(request.resource.data.members.toSet()).hasOnly([request.auth.uid]);
 
       match /feed/{id} {
+        // a workout summary: these fields only, within these sizes
+        function validPost(d) {
+          return d.keys().hasOnly(['start', 'durationS', 'sets', 'volume', 'points', 'unit', 'title', 'lifts', 'uid', 'name', 'photo', 'kudos'])
+            && d.uid == request.auth.uid
+            && d.start is number
+            && d.points is int && d.points >= 0 && d.points <= 400
+            && d.durationS is int && d.durationS >= 0 && d.durationS <= 86400
+            && d.sets is int && d.sets >= 0 && d.sets <= 500
+            && d.volume is number && d.volume >= 0
+            && d.get('unit', 'kg') in ['kg', 'lb']
+            && str(d.get('title', ''), 80)
+            && str(d.get('name', ''), 60)
+            && str(d.get('photo', ''), 1000)
+            && d.get('lifts', []) is list && d.get('lifts', []).size() <= 6
+            && d.get('kudos', []) is list && d.get('kudos', []).size() <= 200;
+        }
+        function kudosDelta() {
+          let before = resource.data.get('kudos', []).toSet();
+          let after = request.resource.data.get('kudos', []).toSet();
+          return after.difference(before).hasOnly([request.auth.uid]) && before.difference(after).hasOnly([request.auth.uid]);
+        }
         allow read: if signedIn() && request.auth.uid in members();
-        allow create: if signedIn() && request.auth.uid in members()
-          && request.resource.data.uid == request.auth.uid
-          && request.resource.data.points is int && request.resource.data.points <= 400
-          && request.resource.data.durationS is int && request.resource.data.durationS <= 86400;
-        // other members can only give or take back kudos
+        // only after the consent screen
+        allow create: if signedIn() && request.auth.uid in members() && hasConsent()
+          && validPost(request.resource.data) && request.resource.data.get('kudos', []).size() == 0;
+        // your own post: still a valid summary, its kudos untouched; anyone else: only their own kudos
         allow update: if signedIn() && request.auth.uid in members()
-          && (resource.data.uid == request.auth.uid
-              || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['kudos']));
+          && ((resource.data.uid == request.auth.uid && validPost(request.resource.data)
+                && request.resource.data.get('kudos', []) == resource.data.get('kudos', []))
+              || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['kudos']) && kudosDelta()));
         allow delete: if signedIn() && resource.data.uid == request.auth.uid;
       }
     }
